@@ -1,0 +1,5 @@
+# TLS key/cert for wheel.py: generate your own, never commit
+*.pem
+.DS_Store
+*.app/
+.swiftpm/
