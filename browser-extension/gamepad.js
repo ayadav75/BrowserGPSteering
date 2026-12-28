@@ -3,7 +3,7 @@
 // Values arrive from bridge.js as DOM events. Nothing connects until the page actually looks for gamepads.
 (() => {
   const realGetGamepads = navigator.getGamepads.bind(navigator);
-  const STALE_MS = 300; // phone went quiet: let go of everything, like the receiver does with keys
+  const STALE_MS = 300; // phone went quiet: let go of everything
 
   // Vibration: hand it to bridge.js, which sends it to the phone as "strong,weak,milliseconds".
   const rumble = (strong, weak, ms) =>

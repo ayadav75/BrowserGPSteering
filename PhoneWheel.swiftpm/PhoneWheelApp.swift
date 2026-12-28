@@ -29,7 +29,8 @@ struct PhoneWheelApp: App {
 
 final class Controller: NSObject, ObservableObject, CBPeripheralManagerDelegate {
     // Screen state. `display` is refreshed ~33 times a second so redrawing never competes with input.
-    @Published var display = 0.0
+    @Published var display = 0.0  // steering sent to the game, -1...1
+    @Published var turn = 0.0     // how far the phone is turned from center, in degrees
     @Published var usb = false
     @Published var ble = false
     @Published var steeringOn = true
@@ -39,9 +40,16 @@ final class Controller: NSObject, ObservableObject, CBPeripheralManagerDelegate 
     @Published var inverted = UserDefaults.standard.bool(forKey: "inverted") {
         didSet { UserDefaults.standard.set(inverted, forKey: "inverted") }
     }
+    // Dynamic pedals follow the finger's height; fixed ones are fully on at any touch.
+    @Published var brakeDynamic = UserDefaults.standard.bool(forKey: "brakeDynamic") {
+        didSet { UserDefaults.standard.set(brakeDynamic, forKey: "brakeDynamic") }
+    }
+    @Published var gasDynamic = UserDefaults.standard.object(forKey: "gasDynamic") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(gasDynamic, forKey: "gasDynamic") }
+    }
 
     // Live input.
-    private var angle = 0.0, zero = 0.0, steer = 0.0
+    private var angle = 0.0, zero = 0.0, turned = 0.0, steer = 0.0
     private var gas = 0.0, brake = 0.0
     private var samples = 0
 
@@ -74,13 +82,14 @@ final class Controller: NSObject, ObservableObject, CBPeripheralManagerDelegate 
             self.angle = atan2(-g.y, -g.x) * 180 / .pi
             self.updateSteer()
             self.samples += 1
-            if self.samples % 3 == 0 { self.display = self.steer }
+            if self.samples % 3 == 0 { self.display = self.steer; self.turn = self.turned }
         }
     }
 
     private func updateSteer() {
         var a = angle - zero
         if a > 180 { a -= 360 } else if a < -180 { a += 360 }
+        turned = a
         steer = steeringOn ? max(-1, min(1, (inverted ? -a : a) / lockAngle)) : 0
         send()
     }
@@ -201,33 +210,63 @@ final class Rumble {
     }
 }
 
+/// Tarmac, chalk, and the two pedal colors. Yellow marks the wheel's center stripe and anything switched away from normal.
+enum Paint {
+    static let tarmac = Color(red: 0.149, green: 0.161, blue: 0.180)
+    static let raised = Color(red: 0.243, green: 0.259, blue: 0.290)
+    static let chalk = Color(red: 0.953, green: 0.945, blue: 0.925)
+    static let stripe = Color(red: 1.0, green: 0.773, blue: 0.239)
+    static let brake = UIColor(red: 0.898, green: 0.220, blue: 0.176, alpha: 1)
+    static let gas = UIColor(red: 0.071, green: 0.541, blue: 0.286, alpha: 1)
+}
+
 /// Pedal with raw UIKit touches (no gesture-recognizer delay). Analog: finger height sets the amount,
 /// sliding changes it live, the highest finger wins. Static: any touch = 100%.
+/// The visible plate stops short of the phone's edge, but touches in that gap still count.
 final class PedalView: UIView {
     private let onChange: (Double) -> Void
-    private let fill = UIView()
+    private let insets: UIEdgeInsets
+    private let plate = UIView(), fill = UIView(), level = UIView()
+    private let ribs = (0..<3).map { _ in UIView() }  // 25, 50 and 75%, analog only
+    private let amount = UILabel()
     private var fingers: [UITouch: Double] = [:]
     private var value = 0.0
     private var voiceOverValue = 0.0
 
-    private let analog: Bool
+    var analog: Bool { didSet { if analog != oldValue { setNeedsLayout() } } }
 
-    init(label: String, color: UIColor, analog: Bool, onChange: @escaping (Double) -> Void) {
+    init(label: String, color: UIColor, insets: UIEdgeInsets, analog: Bool, onChange: @escaping (Double) -> Void) {
         self.onChange = onChange
+        self.insets = insets
         self.analog = analog
         super.init(frame: .zero)
         isMultipleTouchEnabled = true
-        backgroundColor = color.withAlphaComponent(0.35)
+        plate.isUserInteractionEnabled = false
+        plate.backgroundColor = color.withAlphaComponent(0.28)
+        plate.layer.cornerRadius = 28
+        plate.layer.cornerCurve = .continuous
+        plate.clipsToBounds = true
+        addSubview(plate)
         fill.backgroundColor = color
-        fill.isUserInteractionEnabled = false
-        addSubview(fill)
-        let l = UILabel()
-        l.text = label
-        l.font = .systemFont(ofSize: 34, weight: .bold)
-        l.textColor = .white
-        l.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(l)
-        NSLayoutConstraint.activate([l.centerXAnchor.constraint(equalTo: centerXAnchor), l.centerYAnchor.constraint(equalTo: centerYAnchor)])
+        let chalk = UIColor(Paint.chalk)
+        level.backgroundColor = chalk
+        ribs.forEach { $0.backgroundColor = chalk.withAlphaComponent(0.22); $0.layer.cornerRadius = 3 }
+        let name = UILabel()
+        name.text = label
+        name.font = .systemFont(ofSize: 22, weight: .semibold, width: .expanded)
+        name.adjustsFontSizeToFitWidth = true
+        amount.font = .monospacedDigitSystemFont(ofSize: 30, weight: .bold)
+        amount.text = " "
+        [name, amount].forEach { $0.textColor = chalk }
+        let text = UIStackView(arrangedSubviews: [name, amount])
+        text.axis = .vertical
+        text.translatesAutoresizingMaskIntoConstraints = false
+        ([fill, level] + ribs + [text]).forEach(plate.addSubview)
+        NSLayoutConstraint.activate([
+            text.topAnchor.constraint(equalTo: plate.topAnchor, constant: 14),
+            text.leadingAnchor.constraint(equalTo: plate.leadingAnchor, constant: 22),
+            text.trailingAnchor.constraint(equalTo: plate.trailingAnchor, constant: -22),
+        ])
         isAccessibilityElement = true
         accessibilityLabel = label
         accessibilityTraits = .adjustable
@@ -237,12 +276,19 @@ final class PedalView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        plate.frame = bounds.inset(by: insets)
+        for (i, rib) in ribs.enumerated() {
+            rib.isHidden = !analog
+            rib.frame = CGRect(x: 22, y: plate.bounds.height * CGFloat(i + 1) / 4 - 3, width: plate.bounds.width - 44, height: 6)
+        }
         layoutFill()
     }
 
     private func layoutFill() {
-        let h = bounds.height * value
-        fill.frame = CGRect(x: 0, y: bounds.height - h, width: bounds.width, height: h)
+        let h = plate.bounds.height * value
+        fill.frame = CGRect(x: 0, y: plate.bounds.height - h, width: plate.bounds.width, height: h)
+        level.frame = CGRect(x: 0, y: plate.bounds.height - h, width: plate.bounds.width, height: value > 0 ? 3 : 0)
+        amount.text = value > 0 ? "\(Int((value * 100).rounded()))%" : " "
     }
 
     private func update() {
@@ -255,8 +301,8 @@ final class PedalView: UIView {
     }
 
     private func track(_ t: Set<UITouch>) {
-        for touch in t where bounds.height > 0 {
-            let h = max(0, min(1, 1 - touch.location(in: self).y / bounds.height))  // 0 = bottom edge, 1 = top
+        for touch in t where plate.bounds.height > 0 {
+            let h = max(0, min(1, 1 - touch.location(in: plate).y / plate.bounds.height))  // 0 = bottom of the plate, 1 = top
             fingers[touch] = analog ? h : 1
         }
         update()
@@ -280,52 +326,153 @@ final class PedalView: UIView {
 struct Pedal: UIViewRepresentable {
     let label: String
     let color: UIColor
-    var analog = false
+    let insets: UIEdgeInsets
+    let analog: Bool
     let onChange: (Double) -> Void
-    func makeUIView(context: Context) -> PedalView { PedalView(label: label, color: color, analog: analog, onChange: onChange) }
-    func updateUIView(_ v: PedalView, context: Context) {}
+    func makeUIView(context: Context) -> PedalView { PedalView(label: label, color: color, insets: insets, analog: analog, onChange: onChange) }
+    func updateUIView(_ v: PedalView, context: Context) { v.analog = analog }
 }
 
-struct SteerBar: View {
-    let value: Double
+/// The gauge stays level in the real world while the phone turns around it; the yellow stripe is fixed to the
+/// phone, like the tape at the top of a racing wheel. The band between the two stops is the usable turn.
+struct WheelDial: View {
+    let turn: Double, steer: Double, lock: Double
+    let on: Bool
+    private let band = 14.0
+
     var body: some View {
-        GeometryReader { g in
+        ZStack {
             ZStack {
-                Capsule().fill(.gray.opacity(0.3))
-                Capsule().fill(.white).frame(width: 8).offset(x: value * (g.size.width - 8) / 2)
+                arc(-lock, lock).stroke(Paint.raised, style: StrokeStyle(lineWidth: band))
+                if on { arc(min(0, held), max(0, held)).stroke(Paint.chalk, style: StrokeStyle(lineWidth: band)) }
+                ForEach([-lock, 0, lock], id: \.self) { a in
+                    Capsule().fill(Paint.chalk).frame(width: 3, height: 24)
+                        .frame(maxHeight: .infinity, alignment: .top).rotationEffect(.degrees(a))
+                }
+                VStack(spacing: 0) {
+                    Text(on ? "\(Int(abs(turn).rounded()))°" : "Off")
+                        .font(.system(size: 40, weight: .bold).width(.expanded)).monospacedDigit()
+                    Text(caption).font(.subheadline.weight(.medium)).foregroundStyle(Paint.chalk.opacity(0.75))
+                }
             }
+            .rotationEffect(.degrees(on ? -turn : 0))
+            Capsule().fill(on ? Paint.stripe : Paint.raised).frame(width: 12, height: 30)
+                .frame(maxHeight: .infinity, alignment: .top).offset(y: -3)
         }
-        .frame(height: 14)
+        .aspectRatio(1, contentMode: .fit)
+        .accessibilityElement()
         .accessibilityLabel("Steering")
-        .accessibilityValue(String(format: "%+.2f", value))
+        .accessibilityValue(on ? "\(Int(abs(turn).rounded())) degrees, \(caption)" : "Off")
+    }
+
+    private var held: Double { max(-lock, min(lock, turn)) }
+
+    private var caption: String {
+        if !on { return "Pedals only" }
+        if abs(steer) >= 1 { return "Full lock" }
+        return abs(steer) < 0.03 ? "Straight" : steer < 0 ? "Left" : "Right"
+    }
+
+    /// Angles in degrees, 0 = top, positive = clockwise.
+    private func arc(_ from: Double, _ to: Double) -> some Shape {
+        Circle().inset(by: 12).trim(from: 0, to: (to - from) / 360).rotation(.degrees(from - 90))
+    }
+}
+
+struct PadButton: ButtonStyle {
+    var changed = false  // switched away from normal
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .foregroundStyle(changed ? Paint.tarmac : Paint.chalk)
+            .background(changed ? Paint.stripe : Paint.raised, in: .rect(cornerRadius: 14, style: .continuous))
+            .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var c: Controller
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    pedalMode("Brakes", $c.brakeDynamic)
+                    pedalMode("Accelerator", $c.gasDynamic)
+                } footer: {
+                    Text("Dynamic: the higher you press, the stronger. Fixed: any touch is 100%.")
+                }
+                Section("Steering") {
+                    HStack(spacing: 16) {
+                        Text("Full lock at \(Int(c.lockAngle))°").monospacedDigit()
+                        Slider(value: $c.lockAngle, in: 20...180, step: 5) { Text("Full lock angle") }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Paint.tarmac)
+            .tint(Paint.stripe)
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func pedalMode(_ name: String, _ dynamic: Binding<Bool>) -> some View {
+        LabeledContent(name) {
+            Picker(name, selection: dynamic) {
+                Text("Dynamic").tag(true)
+                Text("Fixed").tag(false)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 220)
+        }
     }
 }
 
 struct ContentView: View {
     @ObservedObject var c: Controller
+    @State private var showSettings = false
     var body: some View {
         HStack(spacing: 0) {
-            Pedal(label: "BRAKE", color: .systemRed) { c.setBrake($0) }
+            // The gap at the top and outer side keeps a full press off the phone's edge.
+            Pedal(label: "Brakes", color: Paint.brake, insets: .init(top: 40, left: 40, bottom: 16, right: 8),
+                  analog: c.brakeDynamic) { c.setBrake($0) }
             VStack(spacing: 10) {
-                SteerBar(value: c.display)
-                Text(String(format: "%+.2f", c.display)).monospacedDigit()
-                Text("USB \(c.usb ? "on" : "off") · Bluetooth \(c.ble ? "on" : "off")").font(.footnote)
-                Toggle("Steering", isOn: $c.steeringOn)
-                Text("Full lock at \(Int(c.lockAngle))°").font(.footnote)
-                Slider(value: $c.lockAngle, in: 20...180, step: 5)
-                HStack {
-                    Button("Center") { c.center() }
+                Label(connection, systemImage: c.usb ? "cable.connector" : c.ble ? "iphone.radiowaves.left.and.right" : "exclamationmark.triangle.fill")
+                    .font(.footnote.weight(.medium)).multilineTextAlignment(.center)
+                    .foregroundStyle(c.usb || c.ble ? Paint.chalk.opacity(0.75) : Paint.stripe)
+                    .frame(minHeight: 36)
+                WheelDial(turn: c.turn, steer: c.display, lock: c.lockAngle, on: c.steeringOn)
+                Button("Center") { c.center() }.buttonStyle(PadButton())
+                HStack(spacing: 8) {
                     Button(c.inverted ? "Inverted" : "Invert") { c.inverted.toggle() }
+                        .buttonStyle(PadButton(changed: c.inverted))
+                    Button(c.steeringOn ? "Steering on" : "Steering off") { c.steeringOn.toggle() }
+                        .buttonStyle(PadButton(changed: !c.steeringOn))
+                    Button { showSettings = true } label: { Image(systemName: "gearshape.fill") }
+                        .buttonStyle(PadButton()).frame(width: 50)
+                        .accessibilityLabel("Settings")
                 }
-                .buttonStyle(.bordered)
             }
-            .padding(.horizontal, 16)
-            .frame(width: 260)
-            Pedal(label: "GAS", color: .systemGreen, analog: true) { c.setGas($0) }
-                .padding([.top, .trailing], 40)  // keep full throttle (top) away from the phone's edge
+            .padding(.horizontal, 8)
+            .padding(.top, 14)
+            .padding(.bottom, 24)
+            .frame(width: 272)
+            Pedal(label: "Accelerator", color: Paint.gas, insets: .init(top: 40, left: 8, bottom: 16, right: 40),
+                  analog: c.gasDynamic) { c.setGas($0) }
         }
-        .foregroundStyle(.white)
-        .background(.black)
+        .foregroundStyle(Paint.chalk)
+        .background(Paint.tarmac)
         .ignoresSafeArea()
+        .sheet(isPresented: $showSettings) { SettingsView(c: c) }
+    }
+
+    private var connection: String {
+        if c.usb { return "Connected by cable" }
+        return c.ble ? "Connected by Bluetooth" : "Not connected\nStart the receiver on your Mac"
     }
 }

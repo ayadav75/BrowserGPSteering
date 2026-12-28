@@ -1,81 +1,18 @@
-// Mac side of PhoneWheel: takes steering from the iPhone app over USB or Bluetooth and presses arrow keys.
+// Mac side of PhoneWheel: takes steering from the iPhone app over USB or Bluetooth and hands it to the
+// PhoneWheel Gamepad browser extension. Nothing else on the Mac gets input.
 // Build and run with ./run.sh (it packages this as a tiny .app: macOS only grants Bluetooth to an app with its own Info.plist).
-// Self-check: swiftc receiver.swift -o /tmp/pw && /tmp/pw --test
 import Foundation
 import CoreBluetooth
-import ApplicationServices  // CGEvent key presses + Accessibility check
 import Network
 
-let LEFT: CGKeyCode = 123, RIGHT: CGKeyCode = 124, GAS: CGKeyCode = 126, BRAKE: CGKeyCode = 125  // arrows. WASD: 0, 2, 13, 1
-let DEADZONE = 0.03
-let TICK = 1.0 / 60  // one key decision per game frame
 let PORT: UInt16 = 2345  // must match the iPhone app
 let WS_PORT: NWEndpoint.Port = 2346  // must match browser-extension/bridge.js
 let serviceUUID = CBUUID(string: "6E1F0001-5A4B-4C3D-9E2F-1A2B3C4D5E6F")
 let charUUID = CBUUID(string: "6E1F0002-5A4B-4C3D-9E2F-1A2B3C4D5E6F")
 
-// State, touched only on the main thread.
-var steer = 0.0, lastPacket = Date.distantPast
-var held: [CGKeyCode: Bool] = [:]
-
-func key(_ code: CGKeyCode, _ down: Bool) {
-    if held[code] == down { return }
-    held[code] = down
-    CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)?.post(tap: .cghidEventTap)
-}
-
-/// Games only see keys as on/off, so an analog amount (0...1) becomes a key pattern whose average equals
-/// the amount, spread as evenly as possible: 0.5 = on,off,on,off; 0.25 = on,off,off,off; 1 = held.
-/// (Error diffusion, one decision per tick.) Starting from zero, the first decision presses at once.
-struct Modulator {
-    private var acc = 0.999
-    mutating func next(_ amount: Double) -> Bool {
-        let m = amount < DEADZONE ? 0 : min(1, amount)
-        guard m > 0 else { acc = 0.999; return false }  // primed for an instant press next time
-        acc += m
-        guard acc >= 1 else { return false }
-        acc -= 1
-        return true
-    }
-}
-
-/// Packet: [steer as Int8 -100...100, gas 0...100, brake 0...100].
-func parse(_ b: [UInt8]) -> (steer: Double, gas: Double, brake: Double)? {
-    guard b.count >= 3 else { return nil }
-    return (max(-1, min(1, Double(Int8(bitPattern: b[0])) / 100)), min(1, Double(b[1]) / 100), min(1, Double(b[2]) / 100))
-}
-
-var gas = 0.0, brake = 0.0, steerSide = 0.0
-var steerMod = Modulator(), gasMod = Modulator(), brakeMod = Modulator()
-
-func stepSteer(_ s: Double) {
-    let side: Double = s > 0 ? 1 : -1
-    if side != steerSide { steerSide = side; steerMod = Modulator() }  // a change of direction reacts at once
-    let on = steerMod.next(abs(s))
-    key(LEFT, on && side < 0)
-    key(RIGHT, on && side > 0)
-}
-
-func stepPedals(_ g: Double, _ b: Double) {
-    key(GAS, gasMod.next(g))
-    key(BRAKE, brakeMod.next(b))
-}
-
-func apply(_ b: [UInt8]) {
-    guard let p = parse(b) else { return }
-    let started = (p.gas >= DEADZONE) != (gas >= DEADZONE) || (p.brake >= DEADZONE) != (brake >= DEADZONE)
-    steer = p.steer
-    gas = p.gas
-    brake = p.brake
-    lastPacket = Date()
-    if started && browsers.isEmpty { stepPedals(gas, brake) }  // pressing or lifting a pedal hits the keyboard now, not on the next tick
-    forward(b)
-}
-
 // MARK: Gamepad feed for the browser extension (local only)
 
-/// Browsers running the PhoneWheel Gamepad extension. While any is connected, input goes to them as a
-/// gamepad and the arrow keys stay up, so the game never gets both.
+/// Pages running the PhoneWheel Gamepad extension. Touched only on the main thread.
 var browsers: [NWConnection] = []
 
 func startGamepadFeed() {
@@ -83,7 +20,7 @@ func startGamepadFeed() {
     params.requiredInterfaceType = .loopback  // never reachable from the network
     params.defaultProtocolStack.applicationProtocols.insert(NWProtocolWebSocket.Options(), at: 0)
     guard let listener = try? NWListener(using: params, on: WS_PORT) else {
-        print("Gamepad feed unavailable: port \(WS_PORT) is in use. Arrow keys still work.")
+        print("Gamepad feed unavailable: port \(WS_PORT) is in use, so the extension can't connect.")
         return
     }
     listener.newConnectionHandler = { conn in
@@ -91,13 +28,13 @@ func startGamepadFeed() {
             switch state {
             case .ready:
                 browsers.append(conn)
-                print("Browser connected: sending gamepad input, arrow keys off")
-                receiveRumble(conn)
+                print("Browser connected: sending gamepad input")
+                receiveFromBrowser(conn)
             case .failed, .cancelled:
                 let had = browsers.contains { $0 === conn }
                 browsers.removeAll { $0 === conn }
                 if case .failed = state { conn.cancel() }
-                if had { print(browsers.isEmpty ? "Browser disconnected: back to arrow keys" : "A browser disconnected") }
+                if had { print(browsers.isEmpty ? "Browser disconnected" : "A browser disconnected") }
             default:
                 break
             }
@@ -107,6 +44,8 @@ func startGamepadFeed() {
     listener.start(queue: .main)
 }
 
+/// Packet: [steer as Int8 -100...100, gas 0...100, brake 0...100]. The extension checks and clamps the values,
+/// and lets go of everything if they stop coming.
 func forward(_ b: [UInt8]) {
     guard !browsers.isEmpty else { return }
     let ctx = NWConnection.ContentContext(identifier: "pad", metadata: [NWProtocolWebSocket.Metadata(opcode: .binary)])
@@ -116,13 +55,15 @@ func forward(_ b: [UInt8]) {
     }
 }
 
-/// Vibration from the game, passed to the phone unchanged: [strong 0...100, weak 0...100, duration in 10 ms steps].
-func receiveRumble(_ conn: NWConnection) {
+/// From the extension: vibration, passed to the phone unchanged as [strong 0...100, weak 0...100, duration in 10 ms steps],
+/// or the text "stop" from its toolbar button.
+func receiveFromBrowser(_ conn: NWConnection) {
     conn.receiveMessage { data, ctx, _, err in
         let ws = ctx?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
         guard err == nil, let ws, ws.opcode != .close else { conn.cancel(); return }
         if ws.opcode == .binary, let data, data.count == 3 { sendToPhone([UInt8](data)) }
-        receiveRumble(conn)
+        if ws.opcode == .text, data == Data("stop".utf8) { exit(0) }
+        receiveFromBrowser(conn)
     }
 }
 
@@ -220,7 +161,7 @@ func usbLoop() {
             var buf = [UInt8](repeating: 0, count: 3)
             while readAll(fd, &buf) {
                 let b = buf
-                DispatchQueue.main.async { apply(b) }
+                DispatchQueue.main.async { forward(b) }
             }
             DispatchQueue.main.sync { usbFD = nil }  // before close, so nothing writes to a reused descriptor
             close(fd)
@@ -278,7 +219,7 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
-        if let v = ch.value { apply([UInt8](v)) }
+        if let v = ch.value { forward([UInt8](v)) }
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
@@ -296,49 +237,7 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
 
 // MARK: Main
 
-if CommandLine.arguments.contains("--test") {
-    func duty(_ a: Double, _ n: Int = 600) -> Double {
-        var m = Modulator(); var on = 0
-        for _ in 0..<n where m.next(a) { on += 1 }
-        return Double(on) / Double(n)
-    }
-    for a in [0.1, 0.25, 0.5, 0.8, 1.0] { precondition(abs(duty(a) - a) < 0.01, "average must match amount \(a)") }
-    precondition(duty(0.02) == 0)                        // deadzone
-    var m = Modulator()
-    precondition(m.next(0.1))                            // starting from zero presses at once
-    precondition(!m.next(0) && m.next(0.1))              // ...and again after letting go
-    m = Modulator()
-    precondition((0..<6).map { _ in m.next(0.5) } == [true, false, true, false, true, false])  // evenly spread
-    precondition(parse([UInt8(bitPattern: -50), 30, 100])! == (-0.5, 0.3, 1))
-    precondition(parse([UInt8(bitPattern: 127), 255, 0])! == (1, 1, 0))  // out-of-range values are clamped
-    precondition(parse([1, 2]) == nil)
-    precondition(UInt16(2345).bigEndian == 0x2909)       // port byte order usbmuxd expects
-    print("ok")
-    exit(0)
-}
-
 signal(SIGPIPE, SIG_IGN)  // a write to a closed usbmuxd socket must not kill the process
-signal(SIGINT, SIG_IGN)
-let sigint = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
-sigint.setEventHandler {
-    for k in [LEFT, RIGHT, GAS, BRAKE] { key(k, false) }  // never leave a key stuck down
-    exit(0)
-}
-sigint.resume()
-
-let ticker = DispatchSource.makeTimerSource(queue: .main)
-ticker.schedule(deadline: .now(), repeating: TICK, leeway: .milliseconds(1))
-ticker.setEventHandler {
-    // Keys only while no browser takes the gamepad feed; phone gone quiet releases everything.
-    let keys = Date().timeIntervalSince(lastPacket) < 0.3 && browsers.isEmpty
-    stepSteer(keys ? steer : 0)
-    stepPedals(keys ? gas : 0, keys ? brake : 0)
-}
-ticker.resume()
-
-// Without Accessibility permission macOS silently drops every key press, so say so up front (and ask).
-let trusted = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue(): true] as CFDictionary)
-print(trusted ? "Accessibility: allowed" : "Accessibility: NOT allowed - turn on PhoneWheel Receiver in System Settings > Privacy & Security > Accessibility, then restart this")
 
 let ble = BLE()
 startGamepadFeed()

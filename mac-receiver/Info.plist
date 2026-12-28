@@ -12,6 +12,17 @@
 	<string>local.phonewheel.receiver</string>
 	<key>CFBundleName</key>
 	<string>PhoneWheel Receiver</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>local.phonewheel.receiver</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>phonewheel</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>Receives steering from your iPhone over Bluetooth.</string>
 </dict>

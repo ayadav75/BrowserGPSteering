@@ -3,6 +3,8 @@
   "name": "PhoneWheel Gamepad",
   "version": "1.0",
   "description": "Shows your iPhone (through the PhoneWheel receiver on this Mac) to web games as a gamepad.",
+  "action": { "default_title": "Start or stop PhoneWheel receiver" },
+  "background": { "service_worker": "start.js" },
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
