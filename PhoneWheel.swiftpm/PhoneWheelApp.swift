@@ -2,11 +2,13 @@ import SwiftUI
 import UIKit
 import CoreMotion
 import CoreBluetooth
+import CoreHaptics
 import Network
 
 // Must match mac-receiver/receiver.swift.
 // Packet: 3 bytes = [steer as Int8 -100...100, gas 0...100, brake 0...100].
 // Sent on every motion reading (100 per second) and the instant a pedal changes.
+// The Mac sends vibration back: 3 bytes = [strong 0...100, weak 0...100, duration in 10 ms steps].
 let usbPort: NWEndpoint.Port = 2345
 let serviceUUID = CBUUID(string: "6E1F0001-5A4B-4C3D-9E2F-1A2B3C4D5E6F")
 let charUUID = CBUUID(string: "6E1F0002-5A4B-4C3D-9E2F-1A2B3C4D5E6F")
@@ -45,7 +47,8 @@ final class Controller: NSObject, ObservableObject, CBPeripheralManagerDelegate 
 
     private let motion = CMMotionManager()
     private var peripheral: CBPeripheralManager?
-    private let ch = CBMutableCharacteristic(type: charUUID, properties: [.notify], value: nil, permissions: [.readable])
+    private let ch = CBMutableCharacteristic(type: charUUID, properties: [.notify, .writeWithoutResponse], value: nil, permissions: [.readable, .writeable])
+    private let rumble = Rumble()
     private var blePending = false
     private var listener: NWListener?
     private var conns: [NWConnection] = []
@@ -105,6 +108,19 @@ final class Controller: NSObject, ObservableObject, CBPeripheralManagerDelegate 
         }
         conn.start(queue: .main)
         usb = true
+        receive(conn)
+    }
+
+    private func receive(_ conn: NWConnection) {
+        conn.receive(minimumIncompleteLength: 3, maximumLength: 3) { [weak self, weak conn] data, _, done, err in
+            guard let self, let conn else { return }
+            if let data { self.rumble.play([UInt8](data)) }
+            if done || err != nil { conn.cancel() } else { self.receive(conn) }
+        }
+    }
+
+    func peripheralManager(_ p: CBPeripheralManager, didReceiveWrite requests: [CBATTRequest]) {
+        if let v = requests.last?.value { rumble.play([UInt8](v)) }
     }
 
     func peripheralManagerDidUpdateState(_ p: CBPeripheralManager) {
@@ -127,6 +143,61 @@ final class Controller: NSObject, ObservableObject, CBPeripheralManagerDelegate 
 
     func peripheralManagerIsReady(toUpdateSubscribers p: CBPeripheralManager) {
         if blePending { blePending = false; send() }
+    }
+}
+
+/// Game vibration on the iPhone's Taptic Engine. Main thread only. Does nothing on devices without one.
+final class Rumble {
+    private var engine: CHHapticEngine?
+    private var player: CHHapticAdvancedPatternPlayer?
+    private var playing = false
+    private var stop: DispatchWorkItem?
+
+    /// One endless buzz whose strength is changed live, because games resend the effect many times a second.
+    private func prepare() throws -> CHHapticAdvancedPatternPlayer {
+        if let player { return player }
+        let e = try CHHapticEngine()
+        e.playsHapticsOnly = true
+        // iOS stops the engine when the app leaves the screen: rebuild it on the next vibration.
+        e.stoppedHandler = { [weak self] _ in DispatchQueue.main.async { self?.drop() } }
+        e.resetHandler = { [weak self] in DispatchQueue.main.async { self?.drop() } }
+        try e.start()
+        let buzz = CHHapticEvent(eventType: .hapticContinuous, parameters: [
+            CHHapticEventParameter(parameterID: .hapticIntensity, value: 1),
+            CHHapticEventParameter(parameterID: .hapticSharpness, value: 0),
+        ], relativeTime: 0, duration: 10)
+        let p = try e.makeAdvancedPlayer(with: CHHapticPattern(events: [buzz], parameters: []))
+        p.loopEnabled = true
+        engine = e
+        player = p
+        return p
+    }
+
+    private func drop() { engine = nil; player = nil; playing = false }
+
+    func play(_ b: [UInt8]) {
+        guard b.count == 3, CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
+        stop?.cancel()
+        let strong = min(1, Float(b[0]) / 100), weak = min(1, Float(b[1]) / 100)
+        let level = max(strong, weak)
+        guard level > 0, b[2] > 0 else { halt(); return }
+        do {
+            let p = try prepare()
+            if !playing { try p.start(atTime: CHHapticTimeImmediate); playing = true }
+            // A controller's strong motor is a deep rumble, the weak one a fine buzz: sharpness is the mix.
+            try p.sendParameters([
+                CHHapticDynamicParameter(parameterID: .hapticIntensityControl, value: level, relativeTime: 0),
+                CHHapticDynamicParameter(parameterID: .hapticSharpnessControl, value: weak / (strong + weak), relativeTime: 0),
+            ], atTime: CHHapticTimeImmediate)
+        } catch { drop(); return }
+        let s = DispatchWorkItem { [weak self] in self?.halt() }
+        stop = s
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(b[2]) / 100, execute: s)
+    }
+
+    private func halt() {
+        if playing { try? player?.stop(atTime: CHHapticTimeImmediate) }
+        playing = false
     }
 }
 

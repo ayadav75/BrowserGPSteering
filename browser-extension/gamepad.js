@@ -5,6 +5,23 @@
   const realGetGamepads = navigator.getGamepads.bind(navigator);
   const STALE_MS = 300; // phone went quiet: let go of everything, like the receiver does with keys
 
+  // Vibration: hand it to bridge.js, which sends it to the phone as "strong,weak,milliseconds".
+  const rumble = (strong, weak, ms) =>
+    document.dispatchEvent(new CustomEvent("phonewheel-rumble", { detail: `${strong},${weak},${ms}` }));
+  const vibrationActuator = {
+    type: "dual-rumble",
+    effects: ["dual-rumble"],
+    playEffect(type, { duration = 0, strongMagnitude = 0, weakMagnitude = 0 } = {}) {
+      if (type !== "dual-rumble") return Promise.reject(new DOMException("Unsupported effect", "NotSupportedError"));
+      rumble(strongMagnitude, weakMagnitude, duration);
+      return new Promise((done) => setTimeout(done, duration, "complete"));
+    },
+    reset() {
+      rumble(0, 0, 0);
+      return Promise.resolve("complete");
+    },
+  };
+
   // One object updated in place, for games that keep the reference from 'gamepadconnected'.
   const pad = {
     id: "PhoneWheel (STANDARD GAMEPAD Vendor: 0000 Product: 0000)",
@@ -14,7 +31,7 @@
     timestamp: 0,
     axes: [0, 0, 0, 0],
     buttons: Array.from({ length: 17 }, () => ({ pressed: false, touched: false, value: 0 })),
-    vibrationActuator: null,
+    vibrationActuator,
   };
   let lastUpdate = 0;
   let wanted = false;

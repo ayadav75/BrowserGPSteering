@@ -92,6 +92,7 @@ func startGamepadFeed() {
             case .ready:
                 browsers.append(conn)
                 print("Browser connected: sending gamepad input, arrow keys off")
+                receiveRumble(conn)
             case .failed, .cancelled:
                 let had = browsers.contains { $0 === conn }
                 browsers.removeAll { $0 === conn }
@@ -112,6 +113,26 @@ func forward(_ b: [UInt8]) {
     for conn in browsers {
         conn.send(content: Data(b.prefix(3)), contentContext: ctx, isComplete: true,
                   completion: .contentProcessed { err in if err != nil { conn.cancel() } })
+    }
+}
+
+/// Vibration from the game, passed to the phone unchanged: [strong 0...100, weak 0...100, duration in 10 ms steps].
+func receiveRumble(_ conn: NWConnection) {
+    conn.receiveMessage { data, ctx, _, err in
+        let ws = ctx?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata
+        guard err == nil, let ws, ws.opcode != .close else { conn.cancel(); return }
+        if ws.opcode == .binary, let data, data.count == 3 { sendToPhone([UInt8](data)) }
+        receiveRumble(conn)
+    }
+}
+
+var usbFD: Int32?  // main thread only
+
+func sendToPhone(_ b: [UInt8]) {
+    if let fd = usbFD {
+        _ = b.withUnsafeBytes { Darwin.send(fd, $0.baseAddress!, b.count, MSG_DONTWAIT) }  // never stall input for a vibration
+    } else {
+        ble.write(b)
     }
 }
 
@@ -195,11 +216,13 @@ func usbLoop() {
     while true {  // retry every second: phone unplugged, app not open, or DeviceID changed after replug
         if let id = usbDeviceID(), let fd = muxConnect(id, PORT) {
             print("USB connected")
+            DispatchQueue.main.sync { usbFD = fd }
             var buf = [UInt8](repeating: 0, count: 3)
             while readAll(fd, &buf) {
                 let b = buf
                 DispatchQueue.main.async { apply(b) }
             }
+            DispatchQueue.main.sync { usbFD = nil }  // before close, so nothing writes to a reused descriptor
             close(fd)
             print("USB disconnected")
         }
@@ -212,10 +235,16 @@ func usbLoop() {
 final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     var cm: CBCentralManager!
     var phone: CBPeripheral?
+    var rumbleChar: CBCharacteristic?
 
     override init() {
         super.init()
         cm = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    func write(_ b: [UInt8]) {
+        guard let ch = rumbleChar, let phone, phone.canSendWriteWithoutResponse else { return }
+        phone.writeValue(Data(b), for: ch, type: .withoutResponse)
     }
 
     func scan() { cm.scanForPeripherals(withServices: [serviceUUID]) }
@@ -243,6 +272,7 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
         for ch in s.characteristics ?? [] where ch.uuid == charUUID {
             p.setNotifyValue(true, for: ch)
+            if ch.properties.contains(.writeWithoutResponse) { rumbleChar = ch }  // missing in older phone app builds
             print("Bluetooth connected")
         }
     }
@@ -254,6 +284,7 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         print("Bluetooth disconnected")
         phone = nil
+        rumbleChar = nil
         scan()
     }
 

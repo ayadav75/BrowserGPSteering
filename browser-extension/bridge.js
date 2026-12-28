@@ -3,6 +3,7 @@
 // site's security policy can't block the local connection.
 const RECEIVER = "ws://127.0.0.1:2346"; // must match WS_PORT in mac-receiver/receiver.swift
 let started = false;
+let ws;
 
 document.addEventListener("phonewheel-want", () => {
   if (started) return;
@@ -10,8 +11,16 @@ document.addEventListener("phonewheel-want", () => {
   connect();
 });
 
+// Vibration for the phone, 3 bytes: [strong 0...100, weak 0...100, duration in 10 ms steps]
+document.addEventListener("phonewheel-rumble", (e) => {
+  const [strong, weak, ms] = String(e.detail).split(",").map(Number);
+  if (![strong, weak, ms].every(Number.isFinite) || ws?.readyState !== WebSocket.OPEN) return;
+  const byte = (v, max) => Math.round(Math.max(0, Math.min(max, v)));
+  ws.send(new Uint8Array([byte(strong * 100, 100), byte(weak * 100, 100), byte(ms / 10, 255)]));
+});
+
 function connect() {
-  const ws = new WebSocket(RECEIVER);
+  ws = new WebSocket(RECEIVER);
   ws.binaryType = "arraybuffer";
   ws.onmessage = (e) => {
     // Same 3 bytes the phone sends: [steer as Int8 -100...100, gas 0...100, brake 0...100]
