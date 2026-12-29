@@ -15,10 +15,24 @@ let charUUID = CBUUID(string: "6E1F0002-5A4B-4C3D-9E2F-1A2B3C4D5E6F")
 /// Pages running the PhoneWheel Gamepad extension. Touched only on the main thread.
 var browsers: [NWConnection] = []
 
+/// Browsers state which site or extension opened a connection, and a page can't fake it. bridge.js counts as the game's
+/// site, start.js as the extension. Any other website is refused.
+func isAllowed(origin: String?) -> Bool {
+    guard let origin else { return false }
+    return origin == "https://browsergp.com" || origin.hasPrefix("chrome-extension://")  // same site as in manifest.json
+}
+
 func startGamepadFeed() {
     let params = NWParameters.tcp
     params.requiredInterfaceType = .loopback  // never reachable from the network
-    params.defaultProtocolStack.applicationProtocols.insert(NWProtocolWebSocket.Options(), at: 0)
+    let ws = NWProtocolWebSocket.Options()
+    ws.setClientRequestHandler(.main) { _, headers in
+        let origin = headers.first { $0.name.lowercased() == "origin" }?.value
+        if isAllowed(origin: origin) { return .init(status: .accept, subprotocol: nil) }
+        print("Refused a connection from \(origin ?? "an unknown program")")
+        return .init(status: .reject, subprotocol: nil)
+    }
+    params.defaultProtocolStack.applicationProtocols.insert(ws, at: 0)
     guard let listener = try? NWListener(using: params, on: WS_PORT) else {
         print("Gamepad feed unavailable: port \(WS_PORT) is in use, so the extension can't connect.")
         return
@@ -214,6 +228,14 @@ final class BLE: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
         for ch in s.characteristics ?? [] where ch.uuid == charUUID {
             p.setNotifyValue(true, for: ch)
             if ch.properties.contains(.writeWithoutResponse) { rumbleChar = ch }  // missing in older phone app builds
+        }
+    }
+
+    /// The phone app only accepts a paired Mac, so the first time macOS and iOS ask to pair before this succeeds.
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
+        if let error {
+            print("Bluetooth pairing failed (\(error.localizedDescription)). Reopen the iPhone app and accept the pairing request.")
+        } else if ch.isNotifying {
             print("Bluetooth connected")
         }
     }

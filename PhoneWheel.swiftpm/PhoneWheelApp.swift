@@ -55,7 +55,9 @@ final class Controller: NSObject, ObservableObject, CBPeripheralManagerDelegate 
 
     private let motion = CMMotionManager()
     private var peripheral: CBPeripheralManager?
-    private let ch = CBMutableCharacteristic(type: charUUID, properties: [.notify, .writeWithoutResponse], value: nil, permissions: [.readable, .writeable])
+    // Encryption required: only a Mac paired with this iPhone can read the steering or send vibration.
+    private let ch = CBMutableCharacteristic(type: charUUID, properties: [.notifyEncryptionRequired, .writeWithoutResponse], value: nil,
+                                             permissions: [.readEncryptionRequired, .writeEncryptionRequired])
     private let rumble = Rumble()
     private var blePending = false
     private var listener: NWListener?

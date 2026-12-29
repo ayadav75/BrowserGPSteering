@@ -1,4 +1,4 @@
-# TLS key/cert for wheel.py: generate your own, never commit
+# Private keys and certificates: never commit
 *.pem
 .DS_Store
 *.app/

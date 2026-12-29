@@ -2,21 +2,19 @@
   "manifest_version": 3,
   "name": "PhoneWheel Gamepad",
   "version": "1.0",
-  "description": "Shows your iPhone (through the PhoneWheel receiver on this Mac) to web games as a gamepad.",
+  "description": "Shows your iPhone (through the PhoneWheel receiver on this Mac) to BrowserGP as a gamepad.",
   "action": { "default_title": "Start or stop PhoneWheel receiver" },
   "background": { "service_worker": "start.js" },
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
+      "matches": ["https://browsergp.com/*"],
       "js": ["bridge.js"],
-      "run_at": "document_start",
-      "all_frames": true
+      "run_at": "document_start"
     },
     {
-      "matches": ["<all_urls>"],
+      "matches": ["https://browsergp.com/*"],
       "js": ["gamepad.js"],
       "run_at": "document_start",
-      "all_frames": true,
       "world": "MAIN"
     }
   ]
